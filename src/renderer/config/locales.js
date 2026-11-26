@@ -1,0 +1,46 @@
+export const messages = {
+  zh: {
+    brand: '多设备投屏控制台', devices: '设备', management: '设备管理', settings: '设置', wall: '投屏墙',
+    minimizeWindow: '最小化', maximizeWindow: '最大化', restoreWindow: '向下还原', closeWindow: '关闭窗口',
+    ready: 'ADB 服务已就绪', addWifi: '添加 Wi-Fi 设备', refresh: '刷新设备', noDevices: '没有发现 Android 设备',
+    noDevicesHint: '请连接 USB 设备，或使用 Wi-Fi 添加设备。', discovering: '正在发现设备…', online: '在线', usb: 'USB', wifi: 'Wi-Fi',
+    list: '列表视图', grid: '格子视图', open: '新窗口预览', preview: '点击预览', close: '关闭视频流', streamOff: '已隐藏',
+    connected: '已连接', connectionHelp: '连接帮助', settingsHint: '统一管理主题、语言、画质和视频输出', general: '通用设置',
+    theme: '主题', dark: '黑夜模式', light: '白天模式', language: '语言', deviceSettings: '设备投屏设置',
+    deviceSettingsHint: '为全部设备统一设置', fps: '刷新率', quality: '画质', standard: '标准', high: '高清', ultra: '超清',
+    resolution: '视频分辨率', phoneResolution: '手机分辨率', restoreDefaultResolution: '恢复默认分辨率', defaultResolutionRestored: '已恢复所有设备的默认分辨率', apply: '应用',
+    display: '显示画面', saved: '设置已保存', noDeviceSettings: '暂无在线设备，默认参数会应用到后续设备',
+    connectionMode: '连接方式', direct: '直接连接', usbWifi: 'USB 切换 Wi-Fi', pair: '无线调试配对', wifiTitle: '连接 Wi-Fi 设备',
+    address: '连接地址', history: '历史连接', noHistory: '暂无历史连接', pairingAddress: '配对地址', pairingCode: '配对码',
+    connectAddress: '连接地址（可选）', port: 'TCP/IP 端口',
+    pairHint: 'Android 11+：在开发者选项 > 无线调试中查看配对地址和配对码。', connect: '连接', cancel: '取消',
+    pairNeedsConnect: '配对成功，请填写无线调试页面中的连接地址。', remove: '移除设备', removed: '设备已移除',
+    noUsb: '没有可切换的 USB 设备', languageZh: '中文', languageEn: 'English',
+    previewConnecting: '正在连接设备…', previewOffline: '设备当前不可用', previewMissing: '未指定设备', previewError: '视频流错误', previewHidden: '该设备画面已隐藏',
+    previewScale: '缩放', previewMinimizeWindow: '最小化', previewMaximizeWindow: '最大化', previewRestoreWindow: '向下还原', previewCloseWindow: '关闭窗口',
+  },
+  en: {
+    brand: 'Multi-device mirroring console', devices: 'Devices', management: 'Device management', settings: 'Settings', wall: 'Mirroring wall',
+    minimizeWindow: 'Minimize', maximizeWindow: 'Maximize', restoreWindow: 'Restore down', closeWindow: 'Close window',
+    ready: 'ADB service ready', addWifi: 'Add Wi-Fi device', refresh: 'Refresh devices', noDevices: 'No Android devices found',
+    noDevicesHint: 'Connect a USB device or add one over Wi-Fi.', discovering: 'Discovering devices…', online: 'Online', usb: 'USB', wifi: 'Wi-Fi',
+    list: 'List view', grid: 'Grid view', open: 'Open preview window', preview: 'Click to preview', close: 'Close video stream', streamOff: 'Hidden',
+    connected: 'Connected', connectionHelp: 'Connection help', settingsHint: 'Manage theme, language, quality, and video output', general: 'General',
+    theme: 'Theme', dark: 'Dark mode', light: 'Light mode', language: 'Language', deviceSettings: 'Device streaming',
+    deviceSettingsHint: 'Apply settings to all devices', fps: 'Frame rate', quality: 'Quality', standard: 'Standard', high: 'High', ultra: 'Ultra',
+    resolution: 'Video resolution', phoneResolution: 'Phone resolution', restoreDefaultResolution: 'Restore default resolution', defaultResolutionRestored: 'Default resolution restored for all devices', apply: 'Apply',
+    display: 'Show video', saved: 'Settings saved', noDeviceSettings: 'No online devices. Defaults apply to future devices.',
+    connectionMode: 'Connection mode', direct: 'Direct connect', usbWifi: 'USB to Wi-Fi', pair: 'Wireless debugging pair', wifiTitle: 'Connect Wi-Fi device',
+    address: 'Connection address', history: 'Connection history', noHistory: 'No saved connections', pairingAddress: 'Pairing address', pairingCode: 'Pairing code',
+    connectAddress: 'Connection address (optional)', port: 'TCP/IP port',
+    pairHint: 'Android 11+: open Developer options > Wireless debugging to find the pairing address and code.', connect: 'Connect', cancel: 'Cancel',
+    pairNeedsConnect: 'Pairing succeeded. Enter the connection address from Wireless debugging.', remove: 'Remove device', removed: 'Device removed',
+    noUsb: 'No USB devices available', languageZh: 'Chinese', languageEn: 'English',
+    previewConnecting: 'Connecting…', previewOffline: 'Device is unavailable', previewMissing: 'No device specified', previewError: 'Video stream error', previewHidden: 'This device preview is hidden',
+    previewScale: 'Scale', previewMinimizeWindow: 'Minimize', previewMaximizeWindow: 'Maximize', previewRestoreWindow: 'Restore down', previewCloseWindow: 'Close window',
+  },
+};
+
+export function translate(language, key) {
+  return messages[language]?.[key] || messages.zh[key] || key;
+}

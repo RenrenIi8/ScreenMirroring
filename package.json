@@ -1,0 +1,53 @@
+{
+  "name": "screen-mirroring",
+  "version": "0.1.0",
+  "description": "USB and Wi-Fi Android screen mirroring console",
+  "main": "src/main.js",
+  "scripts": {
+    "start": "npm run build && electron .",
+    "web": "node src/server.js",
+    "dev": "vite --host 127.0.0.1",
+    "dev:desktop": "node scripts/dev-hot.js",
+    "dev:hot": "npm run dev:desktop",
+    "build": "vite build",
+    "desktop": "npm run build && electron .",
+    "dist:win": "npm run build && electron-builder --win portable",
+    "check": "node --check src/main.js && node --check src/preload.js && node --check src/video-stream.js && node --check src/server.js"
+  },
+  "build": {
+    "appId": "com.screendock.desktop",
+    "productName": "ScreenDock",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "src/**/*",
+      "dist/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "vendor",
+        "to": "vendor",
+        "filter": [
+          "**/*"
+        ]
+      }
+    ],
+    "win": {
+      "target": "portable"
+    },
+    "artifactName": "ScreenDock-${version}-portable.${ext}"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "^6.0.2",
+    "electron": "^32.2.0",
+    "electron-builder": "^26.18.0",
+    "vite": "^8.3.8"
+  },
+  "dependencies": {
+    "@element-plus/icons-vue": "^2.3.2",
+    "element-plus": "^2.14.8",
+    "vue": "^3.5.46"
+  }
+}

@@ -1,40 +1,55 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
+import en from 'element-plus/es/locale/lang/en';
+import zhCn from 'element-plus/es/locale/lang/zh-cn';
 import { Close, Connection, CopyDocument, DataBoard, FullScreen, Help, Minus } from '@element-plus/icons-vue';
-import { api } from './services/api';
+import { api, isWifiDevice } from './services/api';
 import CustomScrollbar from './components/common/CustomScrollbar.vue';
 import SidebarMenu from './components/navigation/SidebarMenu.vue';
 import DeviceManagement from './pages/device-management/DeviceManagement.vue';
 import Settings from './pages/settings/Settings.vue';
 import { translate } from './config/locales';
-const defaults = { fps: 30, bitRate: 24000000, maxSize: null, visible: true };
+import { readMultiControlState, saveMultiControlState } from './services/multi-control';
+const defaults = { fps: 30, bitRate: 24000000, maxSize: null };
 const language = ref(localStorage.getItem('language') || 'zh');
+const elementLocale = computed(() => language.value === 'en' ? en : zhCn);
 const theme = ref(localStorage.getItem('theme') === 'light' ? 'light' : 'dark');
 const page = ref('devices');
 const viewMode = ref('list');
 const devices = ref([]);
-const status = ref('');
-const statusError = ref(false);
 const prefs = reactive(JSON.parse(localStorage.getItem('devicePreferences') || '{}'));
+const hasLegacyVisibilityPreference = Object.values(prefs).some((preference) => preference && typeof preference === 'object' && 'visible' in preference);
+Object.values(prefs).forEach((preference) => {
+  if (preference && typeof preference === 'object') delete preference.visible;
+});
 const hiddenDevices = new Set(JSON.parse(localStorage.getItem('hiddenDeviceSerials') || '[]'));
 const history = reactive(JSON.parse(localStorage.getItem('wifiConnectionHistory') || '[]'));
 const wifiOpen = ref(false);
+const helpOpen = ref(false);
 const wifiBusy = ref(false);
 const wifiMode = ref('direct');
 const pairedPending = ref(false);
 const wifiError = ref('');
 const wifiForm = reactive({ address: '', pairingAddress: '', pairingCode: '', connectAddress: '', usbSerial: '', port: '5555' });
 const resolutionDrafts = reactive({});
+const restoringDefaults = ref(false);
+const multiControl = reactive(readMultiControlState());
 const windowControls = window.screenMirror?.windowControls;
 const windowMaximized = ref(false);
+const openPreviewSerials = reactive(new Set());
 const mainScroll = ref(null);
 const sidebarScroll = ref(null);
 const getMainScroll = () => mainScroll.value;
 const getSidebarScroll = () => sidebarScroll.value;
 let removeMaximizedListener;
+let removeDeviceWindowStateListener;
 
 const t = (key) => translate(language.value, key);
+const localizedT = computed(() => {
+  const currentLanguage = language.value;
+  return (key) => translate(currentLanguage, key);
+});
 const onlineDevices = computed(() => devices.value.filter((device) => device.state === 'device'));
 const defaultPref = () => ({ ...defaults, ...(prefs.__default__ || {}), maxSize: null });
 const prefFor = (serial) => {
@@ -57,13 +72,16 @@ function resolutionDraft(device) {
 }
 
 function setTheme(value) { theme.value = value === 'light' ? 'light' : 'dark'; document.documentElement.dataset.theme = theme.value; localStorage.setItem('theme', theme.value); }
-function setLanguage(value) { language.value = value === 'en' ? 'en' : 'zh'; document.documentElement.lang = language.value === 'zh' ? 'zh-CN' : 'en'; localStorage.setItem('language', language.value); }
+function setLanguage(value) {
+  language.value = value === 'en' ? 'en' : 'zh';
+  document.documentElement.lang = language.value === 'zh' ? 'zh-CN' : 'en';
+  localStorage.setItem('language', language.value);
+}
 function savePrefs() { localStorage.setItem('devicePreferences', JSON.stringify(prefs)); }
-function updateStatus(message, error = false) { status.value = message; statusError.value = error; }
+if (hasLegacyVisibilityPreference) savePrefs();
 function normalize(list) { return list.filter((device) => !device.mdnsAlias || !list.some((other) => other !== device && !other.mdnsAlias && other.state === device.state && other.model === device.model && other.product === device.product)); }
 
 async function refreshDevices() {
-  updateStatus(t('discovering'));
   try {
     const listed = normalize(await api.listDevices()).filter((device) => !hiddenDevices.has(device.serial));
     devices.value = await Promise.all(listed.map(async (device) => {
@@ -82,11 +100,11 @@ async function refreshDevices() {
       return resolved;
     }));
     devices.value.forEach((device) => resolutionDraft(device));
-    updateStatus(devices.value.length ? `${devices.value.length} ${t('connected')}` : t('noDevices'));
-  } catch (error) { devices.value = []; updateStatus(error.message || 'Request failed', true); }
+  } catch (error) { devices.value = []; ElMessage.error(error.message || t('requestFailed')); }
 }
 
 function applyDefault(patch) {
+  if (restoringDefaults.value) return;
   prefs.__default__ = { ...defaultPref(), ...patch };
   for (const device of devices.value) prefs[device.serial] = { ...prefFor(device.serial), ...patch };
   savePrefs();
@@ -94,45 +112,77 @@ function applyDefault(patch) {
 }
 
 async function removeDevice(device) {
-  try { await ElMessageBox.confirm(`${device.model} (${device.serial})`, t('remove'), { type: 'warning' }); } catch { return; }
+  try {
+    await ElMessageBox.confirm(`${device.model} (${device.serial})`, t('remove'), {
+      type: 'warning',
+      confirmButtonText: t('confirm'),
+      cancelButtonText: t('cancel'),
+    });
+  } catch { return; }
   hiddenDevices.add(device.serial);
   localStorage.setItem('hiddenDeviceSerials', JSON.stringify([...hiddenDevices]));
   devices.value = devices.value.filter((item) => item.serial !== device.serial);
+  multiControl.serials = multiControl.serials.filter((serial) => serial !== device.serial);
+  saveMultiControlState(multiControl);
   ElMessage.success(t('removed'));
+  await refreshDevices();
 }
 
-async function restoreDefaultResolutions() {
+function toggleMultiControl() {
+  multiControl.enabled = !multiControl.enabled;
+  saveMultiControlState(multiControl);
+  ElMessage.success(t(multiControl.enabled ? 'multiControlEnabled' : 'multiControlDisabled'));
+}
+
+function toggleMultiControlDevice({ serial, checked }) {
+  const selected = new Set(multiControl.serials);
+  if (checked) selected.add(serial);
+  else selected.delete(serial);
+  multiControl.serials = [...selected];
+  saveMultiControlState(multiControl);
+}
+
+async function restoreDefaults() {
+  if (restoringDefaults.value) return;
+  restoringDefaults.value = true;
   try {
-    if (!onlineDevices.value.length) throw new Error(t('noDevices'));
-    const sizes = await Promise.all(onlineDevices.value.map(async (device) => ({
-      device,
-      size: await api.getScreenSize(device.serial),
-    })));
-    for (const { device, size } of sizes) {
-      const width = Number(size.width);
-      const height = Number(size.height);
-      const result = await api.setResolution({ serial: device.serial, width, height });
+    const resolutions = await Promise.all(onlineDevices.value.map(async (device) => {
+      const size = await api.getScreenSize(device.serial);
+      const result = await api.setResolution({ serial: device.serial, width: size.width, height: size.height });
+      return { device, result };
+    }));
+    // Clear only resolution overrides; preserve frame rate, quality, and other preferences.
+    for (const serial of new Set([...Object.keys(prefs), ...devices.value.map((device) => device.serial)])) {
+      prefs[serial] = { ...prefs[serial], maxSize: null };
+      delete prefs[serial].resolutionWidth;
+      delete prefs[serial].resolutionHeight;
+    }
+    for (const serial of Object.keys(resolutionDrafts)) delete resolutionDrafts[serial];
+    for (const { device, result } of resolutions) {
+      const { width, height, maxSize } = result;
       resolutionDrafts[device.serial] = { width, height };
       prefs[device.serial] = {
         ...prefFor(device.serial),
-        maxSize: result.maxSize,
+        maxSize,
         resolutionWidth: width,
         resolutionHeight: height,
       };
       device.screenWidth = width;
       device.screenHeight = height;
-      device.screenMaxSize = result.maxSize;
+      device.screenMaxSize = maxSize;
     }
     savePrefs();
-    ElMessage.success(t('defaultResolutionRestored'));
-  } catch (error) { ElMessage.error(error.message); }
+    ElMessage.success(t('defaultsRestored'));
+  } catch (error) { ElMessage.error(error.message || t('requestFailed')); }
+  finally { restoringDefaults.value = false; }
 }
 
 async function applyResolution(device) {
+  if (restoringDefaults.value) return;
   try {
     const draft = resolutionDraft(device);
     const width = Number(draft.width); const height = Number(draft.height);
-    if (!Number.isInteger(width) || !Number.isInteger(height) || width < 240 || height < 240) throw new Error('Resolution must be at least 240 × 240');
+    if (!Number.isInteger(width) || !Number.isInteger(height) || width < 240 || height < 240) throw new Error(t('invalidResolution'));
     const result = await api.setResolution({ serial: device.serial, width, height });
     prefs[device.serial] = { ...prefFor(device.serial), maxSize: result.maxSize, resolutionWidth: width, resolutionHeight: height };
     savePrefs();
@@ -156,7 +206,6 @@ async function submitWifi() {
   } catch (error) { wifiError.value = error.message; } finally { wifiBusy.value = false; }
 }
 
-function openHelp() { api.openAdbHelp?.(); }
 function openDevice(serial) { Promise.resolve(api.openDeviceWindow(serial)).catch((error) => ElMessage.error(error.message)); }
 function changeView(mode) { viewMode.value = mode; }
 function minimizeWindow() { windowControls?.minimize(); }
@@ -172,11 +221,22 @@ onMounted(async () => {
     windowMaximized.value = await windowControls.isMaximized();
     removeMaximizedListener = windowControls.onMaximizedChange((value) => { windowMaximized.value = value; });
   }
+  removeDeviceWindowStateListener = window.screenMirror?.onDeviceWindowState?.(({ serial, open }) => {
+    if (!serial) return;
+    if (open) openPreviewSerials.add(serial);
+    else openPreviewSerials.delete(serial);
+  });
+  const openWindows = await window.screenMirror?.getOpenDeviceWindows?.() || [];
+  openWindows.forEach((serial) => openPreviewSerials.add(serial));
   await refreshDevices();
 });
-onBeforeUnmount(() => removeMaximizedListener?.());
+onBeforeUnmount(() => {
+  removeMaximizedListener?.();
+  removeDeviceWindowStateListener?.();
+});
 </script>
 <template>
+  <el-config-provider :locale="elementLocale">
 
    <!-- 侧边菜单 -->
   <el-container class="app-shell">
@@ -193,23 +253,23 @@ onBeforeUnmount(() => removeMaximizedListener?.());
           <el-avatar>S</el-avatar>
           <div v-if="windowControls" class="window-controls" @mousedown.stop>
           <el-tooltip :content="t('minimizeWindow')">
-            <el-button text aria-label="Minimize" @click="minimizeWindow">
+            <el-button text :aria-label="t('minimizeWindow')" @click="minimizeWindow">
             <el-icon><Minus /></el-icon>
             </el-button>
           </el-tooltip>
-          <el-tooltip :content="windowMaximized ? t('restoreWindow') : t('maximizeWindow')"><el-button text :aria-label="windowMaximized ? 'Restore' : 'Maximize'" @click="toggleMaximize"><el-icon><component :is="windowMaximized ? CopyDocument : FullScreen" /></el-icon></el-button></el-tooltip>
-          <el-tooltip :content="t('closeWindow')"><el-button text class="window-close" aria-label="Close" @click="closeWindow"><el-icon><Close /></el-icon></el-button></el-tooltip>
+          <el-tooltip :content="windowMaximized ? t('restoreWindow') : t('maximizeWindow')"><el-button text :aria-label="windowMaximized ? t('restoreWindow') : t('maximizeWindow')" @click="toggleMaximize"><el-icon><component :is="windowMaximized ? CopyDocument : FullScreen" /></el-icon></el-button></el-tooltip>
+          <el-tooltip :content="t('closeWindow')"><el-button text class="window-close" :aria-label="t('closeWindow')" @click="closeWindow"><el-icon><Close /></el-icon></el-button></el-tooltip>
         </div></div>
     </el-header>
     <el-container class="workspace">
-      <el-aside width="236px" class="sidebar">
+      <el-aside class="sidebar">
         <div class="sidebar-scroll-viewport">
           <div ref="sidebarScroll" class="sidebar-scroll"><SidebarMenu :page="page" :t="t" @select="(value) => page = value" /></div>
           <CustomScrollbar :target="getSidebarScroll" />
         </div>
         <!-- 侧边菜单底部-->
         <div class="sidebar-bottom">
-          <el-button text @click="openHelp">
+          <el-button text @click="helpOpen = true">
             <el-icon><Help /></el-icon>
             {{ t('connectionHelp') }}
           </el-button>
@@ -219,8 +279,8 @@ onBeforeUnmount(() => removeMaximizedListener?.());
       <el-main class="content">
         <div class="content-viewport">
         <div ref="mainScroll" class="content-scroll">
-        <DeviceManagement v-if="page === 'devices'" :devices="devices" :status="status" :status-error="statusError" :view-mode="viewMode" :t="t" :preference-for="prefFor" :refresh-devices="refreshDevices" :open-device="openDevice" :remove-device="removeDevice" @add-wifi="wifiOpen = true" @change-view="changeView" />
-        <Settings v-else :devices="devices" :online-devices="onlineDevices" :theme="theme" :language="language" :t="t" :default-pref="defaultPref" :pref-for="prefFor" :resolution-draft="resolutionDraft" :set-theme="setTheme" :set-language="setLanguage" :apply-default="applyDefault" :restore-default-resolutions="restoreDefaultResolutions" :apply-resolution="applyResolution" />
+        <DeviceManagement v-if="page === 'devices'" :devices="devices" :view-mode="viewMode" :t="localizedT" :preference-for="prefFor" :refresh-devices="refreshDevices" :open-device="openDevice" :remove-device="removeDevice" :open-preview-serials="openPreviewSerials" :multi-control-enabled="multiControl.enabled" :multi-control-serials="multiControl.serials" @add-wifi="wifiOpen = true" @change-view="changeView" @toggle-multi-control="toggleMultiControl" @toggle-multi-device="toggleMultiControlDevice" />
+        <Settings v-else :devices="devices" :theme="theme" :language="language" :t="localizedT" :default-pref="defaultPref" :resolution-draft="resolutionDraft" :set-theme="setTheme" :set-language="setLanguage" :apply-default="applyDefault" :restore-defaults="restoreDefaults" :restoring-defaults="restoringDefaults" :apply-resolution="applyResolution" />
         </div>
         <CustomScrollbar :target="getMainScroll" />
         </div>
@@ -228,8 +288,16 @@ onBeforeUnmount(() => removeMaximizedListener?.());
     </el-container>
   </el-container>
 
-  <el-dialog v-model="wifiOpen" :title="t('wifiTitle')" width="520px" destroy-on-close
+  <el-dialog v-model="helpOpen" :title="t('adbHelpTitle')" width="min(520px, 90vw)" destroy-on-close>
+    <el-scrollbar max-height="calc(100dvh - 180px)"><p>{{ t('adbHelpMessage') }}</p></el-scrollbar>
+    <template #footer>
+      <el-button type="primary" @click="helpOpen = false">{{ t('confirm') }}</el-button>
+    </template>
+  </el-dialog>
+
+  <el-dialog v-model="wifiOpen" :title="t('wifiTitle')" width="min(520px, 90vw)" destroy-on-close
     @closed="wifiError = ''; pairedPending = false">
+    <el-scrollbar max-height="calc(100dvh - 180px)">
     <el-form label-position="top" @submit.prevent="submitWifi"><el-form-item :label="t('connectionMode')"><el-select
           v-model="wifiMode"><el-option value="direct" :label="t('direct')" /><el-option value="usb"
             :label="t('usbWifi')" /><el-option value="pair" :label="t('pair')" /></el-select></el-form-item><template
@@ -249,8 +317,12 @@ onBeforeUnmount(() => removeMaximizedListener?.());
             placeholder="192.168.1.20:42531" /></el-form-item><el-alert :title="t('pairHint')" type="info"
           :closable="false" /></template><el-alert v-if="wifiError" :title="wifiError" type="error" :closable="false"
         class="dialog-error" />
-      <div class="dialog-actions"><el-button @click="wifiOpen = false">{{ t('cancel') }}</el-button><el-button
-          type="primary" :loading="wifiBusy" @click="submitWifi">{{ t('connect') }}</el-button></div>
     </el-form>
+    </el-scrollbar>
+    <template #footer>
+      <el-button @click="wifiOpen = false">{{ t('cancel') }}</el-button>
+      <el-button type="primary" :loading="wifiBusy" @click="submitWifi">{{ t('connect') }}</el-button>
+    </template>
   </el-dialog>
+  </el-config-provider>
 </template>

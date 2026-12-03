@@ -110,6 +110,16 @@ function parseMdnsConnectAddress(text) {
   return null;
 }
 
+const INPUT_KEY_NAMES = new Map([
+  [3, 'KEYCODE_HOME'], [4, 'KEYCODE_BACK'], [57, 'KEYCODE_ALT_LEFT'], [59, 'KEYCODE_SHIFT_LEFT'],
+  [61, 'KEYCODE_TAB'], [62, 'KEYCODE_SPACE'], [66, 'KEYCODE_ENTER'], [67, 'KEYCODE_DEL'],
+  [92, 'KEYCODE_PAGE_UP'], [93, 'KEYCODE_PAGE_DOWN'], [111, 'KEYCODE_ESCAPE'], [112, 'KEYCODE_FORWARD_DEL'],
+  [113, 'KEYCODE_CTRL_LEFT'], [117, 'KEYCODE_META_LEFT'], [123, 'KEYCODE_MOVE_END'],
+  [19, 'KEYCODE_DPAD_UP'], [20, 'KEYCODE_DPAD_DOWN'], [21, 'KEYCODE_DPAD_LEFT'], [22, 'KEYCODE_DPAD_RIGHT'],
+]);
+for (let index = 0; index < 26; index += 1) INPUT_KEY_NAMES.set(29 + index, `KEYCODE_${String.fromCharCode(65 + index)}`);
+for (let index = 0; index < 10; index += 1) INPUT_KEY_NAMES.set(index === 0 ? 7 : 7 + index, `KEYCODE_${index}`);
+
 function adbHostCommand(command, host = '127.0.0.1', port = 5037) {
   return new Promise((resolve, reject) => {
     const socket = net.createConnection({ host, port });
@@ -193,6 +203,73 @@ function adbHostDeviceCommand(serial, command, host = '127.0.0.1', port = 5037) 
 class DeviceService {
   constructor(adbPath = findAdbPath()) {
     this.adbPath = adbPath;
+    this.inputChannels = new Map();
+    this.lastKeyRepeatAt = new Map();
+  }
+
+  getInputChannel(serial) {
+    const existing = this.inputChannels.get(serial);
+    if (existing && !existing.failed && !existing.child.killed && !existing.child.stdin.destroyed) return existing;
+    const child = spawn(this.adbPath, ['-s', serial, 'shell'], {
+      windowsHide: true,
+      stdio: ['pipe', 'ignore', 'pipe'],
+    });
+    const channel = { child, queue: Promise.resolve(), failed: false, pendingReject: null, pendingWrites: 0 };
+    this.inputChannels.set(serial, channel);
+    const clear = () => {
+      if (this.inputChannels.get(serial) === channel) this.inputChannels.delete(serial);
+    };
+    const markFailed = (error) => {
+      channel.failed = true;
+      channel.error = error instanceof Error ? error : new Error('ADB input channel closed');
+      channel.pendingReject?.(channel.error);
+      channel.pendingReject = null;
+      clear();
+    };
+    child.once('error', markFailed);
+    child.once('close', () => {
+      channel.failed = true;
+      channel.pendingReject?.(channel.error || new Error('ADB input channel closed'));
+      channel.pendingReject = null;
+      clear();
+    });
+    child.stdin?.on('error', markFailed);
+    child.stderr?.resume();
+    return channel;
+  }
+
+  closeInputChannels() {
+    for (const channel of this.inputChannels.values()) {
+      channel.child.stdin?.end();
+      channel.child.kill();
+    }
+    this.inputChannels.clear();
+  }
+
+  async writeInputCommand(serial, args) {
+    const channel = this.getInputChannel(serial);
+    channel.pendingWrites += 1;
+    channel.queue = channel.queue.catch(() => {}).then(() => new Promise((resolve, reject) => {
+      if (channel.failed || channel.child.stdin.destroyed || !channel.child.stdin.writable) return reject(channel.error || new Error('ADB input channel is closed'));
+      const finish = (error) => {
+        if (channel.pendingReject !== finish) return;
+        channel.pendingReject = null;
+        if (error) {
+          channel.failed = true;
+          channel.error = error;
+          if (this.inputChannels.get(serial) === channel) this.inputChannels.delete(serial);
+          reject(error);
+        } else resolve();
+      };
+      channel.pendingReject = finish;
+      try {
+        channel.child.stdin.write(`${args.join(' ')}\n`, finish);
+      } catch (error) {
+        finish(error);
+      }
+    })).finally(() => { channel.pendingWrites = Math.max(0, channel.pendingWrites - 1); });
+    await channel.queue;
+    return true;
   }
 
   async ensureServer() {
@@ -224,12 +301,6 @@ class DeviceService {
       throw new Error(message || `Unable to connect to ${normalized}`);
     }
     return { address: normalized, message: message || `connected to ${normalized}` };
-  }
-
-  async disconnectWifi(serial) {
-    if (!String(serial || '').trim()) throw new Error('Device serial is required');
-    const result = await run(this.adbPath, ['disconnect', String(serial).trim()]);
-    return { serial: String(serial).trim(), message: commandMessage(result) || `disconnected ${serial}` };
   }
 
   async getDeviceIp(serial) {
@@ -297,22 +368,44 @@ class DeviceService {
     }
   }
 
-  async tap(serial, x, y) {
-    await this.shell(serial, ['input', 'tap', String(Math.round(x)), String(Math.round(y))]);
-    return true;
-  }
-
   async touch(serial, action, x, y) {
     const normalizedAction = String(action || '').toUpperCase();
     if (!['DOWN', 'MOVE', 'UP', 'CANCEL'].includes(normalizedAction)) {
       throw new Error(`Unsupported touch action: ${action}`);
     }
-    await this.shell(serial, ['input', 'motionevent', normalizedAction, String(Math.round(x)), String(Math.round(y))]);
+    await this.writeInputCommand(serial, ['input', 'motionevent', normalizedAction, String(Math.round(x)), String(Math.round(y))]);
     return true;
   }
 
-  async swipe(serial, x1, y1, x2, y2, duration = 300) {
-    await this.shell(serial, ['input', 'swipe', String(Math.round(x1)), String(Math.round(y1)), String(Math.round(x2)), String(Math.round(y2)), String(duration)]);
+  async keyEvent(serial, keycode, metaState = 0, repeat = 0) {
+    const code = Number(keycode);
+    const meta = Number(metaState);
+    if (!Number.isInteger(code) || code < 0 || !Number.isInteger(meta) || meta < 0) {
+      throw new Error('Invalid key event');
+    }
+    const modifiers = [];
+    if (meta & 0x41) modifiers.push('KEYCODE_SHIFT_LEFT');
+    if (meta & 0x12) modifiers.push('KEYCODE_ALT_LEFT');
+    if (meta & 0x3000) modifiers.push('KEYCODE_CTRL_LEFT');
+    if (meta & 0x30000) modifiers.push('KEYCODE_META_LEFT');
+    const key = INPUT_KEY_NAMES.get(code) || String(code);
+    const args = modifiers.length
+      ? ['input', 'keycombination', ...modifiers, key]
+      : ['input', 'keyevent', String(code)];
+    const channel = this.getInputChannel(serial);
+    if (Number(repeat) > 0) {
+      const now = Date.now();
+      const lastAt = this.lastKeyRepeatAt.get(serial) || 0;
+      if (now - lastAt < 35 || channel.pendingWrites >= 8) return true;
+      this.lastKeyRepeatAt.set(serial, now);
+    }
+    await this.writeInputCommand(serial, args);
+    return true;
+  }
+
+  async typeText(serial, text) {
+    const escaped = String(text ?? '').replace(/%/g, '\\%').replace(/ /g, '%s');
+    await this.shell(serial, ['input', 'text', escaped]);
     return true;
   }
 

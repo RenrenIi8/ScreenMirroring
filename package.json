@@ -1,6 +1,6 @@
 {
   "name": "screen-mirroring",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "USB and Wi-Fi Android screen mirroring console",
   "main": "src/main.js",
   "scripts": {

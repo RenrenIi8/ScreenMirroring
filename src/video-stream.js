@@ -13,6 +13,7 @@ const SOCKET_CONNECT_ATTEMPTS = 20;
 const SOCKET_RETRY_DELAY_MS = 100;
 const SOCKET_CONNECT_TOTAL_TIMEOUT_MS = SOCKET_CONNECT_ATTEMPTS * SOCKET_CONNECT_TIMEOUT_MS + (SOCKET_CONNECT_ATTEMPTS - 1) * SOCKET_RETRY_DELAY_MS;
 const STREAM_IDLE_GRACE_MS = 1500;
+const CONTROL_READY_WAIT_MS = 30000;
 
 function encodeTouchMessage(action, x, y, width, height) {
   const actions = { DOWN: 0, UP: 1, MOVE: 2, CANCEL: 3 };
@@ -35,6 +36,20 @@ function encodeTouchMessage(action, x, y, width, height) {
   return message;
 }
 
+function encodeKeyMessage(action, keycode, repeat = 0, metaState = 0) {
+  const actions = { DOWN: 0, UP: 1 };
+  const normalizedAction = String(action || '').toUpperCase();
+  if (!(normalizedAction in actions)) throw new Error(`Unsupported key action: ${action}`);
+  if (![keycode, repeat, metaState].every(Number.isInteger) || keycode < 0 || repeat < 0 || metaState < 0) throw new Error('Invalid key event');
+  const message = Buffer.alloc(14);
+  message[0] = 0;
+  message[1] = actions[normalizedAction];
+  message.writeInt32BE(keycode, 2);
+  message.writeInt32BE(repeat, 6);
+  message.writeInt32BE(metaState, 10);
+  return message;
+}
+
 class VideoSession {
   constructor(serial, fps, bitRate, maxSize, adbPath) {
     this.serial = serial;
@@ -45,6 +60,9 @@ class VideoSession {
     this.port = null;
     this.socket = null;
     this.controlSocket = null;
+    this.controlBuffer = Buffer.alloc(0);
+    this.clipboardRequests = [];
+    this.clipboardSequence = 0n;
     this.serverProcess = null;
     this.buffer = Buffer.alloc(0);
     this.meta = null;
@@ -52,6 +70,9 @@ class VideoSession {
     this.sessionMetaReceived = false;
     this.codecConfig = null;
     this.codecString = 'avc1.640034';
+    this.videoPackets = 0;
+    this.lastVideoPacketAt = 0;
+    this.onDiagnostic = null;
     this.clients = new Set();
     this.closed = false;
     this.idleTimer = null;
@@ -81,6 +102,14 @@ class VideoSession {
       });
     }
     this.serverProcess.on('close', (code) => {
+      this.onDiagnostic?.({
+        stage: 'scrcpy-process-close',
+        serial: this.serial,
+        code,
+        signal: this.serverProcess?.signalCode || null,
+        sessionAlreadyClosed: this.closed,
+        serverOutput: this.serverOutput,
+      });
       if (!this.closed) this.fail(new Error(this.serverOutput.trim() || `scrcpy-server exited with code ${code}`));
     });
     const videoConnection = await this.connectWithRetry();
@@ -88,13 +117,27 @@ class VideoSession {
     this.socket.setNoDelay(true);
     this.socket.on('data', (chunk) => this.consume(chunk));
     if (videoConnection.initialData?.length) this.consume(videoConnection.initialData);
-    this.socket.on('error', (error) => this.fail(error));
-    this.socket.on('close', () => { if (!this.closed) this.fail(new Error('Video stream closed')); });
+    this.socket.on('error', (error) => {
+      this.onDiagnostic?.({ stage: 'video-socket-error', serial: this.serial, error: error.message });
+      this.fail(error);
+    });
+    this.socket.on('end', () => this.onDiagnostic?.({ stage: 'video-socket-end', serial: this.serial, bytesRead: this.socket.bytesRead }));
+    this.socket.on('close', (hadError) => {
+      this.onDiagnostic?.({ stage: 'video-socket-close', serial: this.serial, hadError, bytesRead: this.socket.bytesRead });
+      if (!this.closed) this.fail(new Error('Video stream closed'));
+    });
     this.controlSocket = await this.connectControlWithRetry();
     this.controlSocket.setNoDelay(true);
-    this.controlSocket.on('data', () => {});
-    this.controlSocket.on('error', (error) => this.fail(error));
-    this.controlSocket.on('close', () => { if (!this.closed) this.fail(new Error('scrcpy control channel closed')); });
+    this.controlSocket.on('data', (chunk) => this.consumeControl(chunk));
+    this.controlSocket.on('error', (error) => {
+      this.onDiagnostic?.({ stage: 'control-socket-error', serial: this.serial, error: error.message });
+      this.failControl(error);
+    });
+    this.controlSocket.on('end', () => this.onDiagnostic?.({ stage: 'control-socket-end', serial: this.serial, bytesRead: this.controlSocket.bytesRead }));
+    this.controlSocket.on('close', (hadError) => {
+      this.onDiagnostic?.({ stage: 'control-socket-close', serial: this.serial, hadError, bytesRead: this.controlSocket?.bytesRead ?? null });
+      if (!this.closed) this.failControl(new Error('scrcpy control channel closed'));
+    });
     return this;
   }
 
@@ -159,6 +202,100 @@ class VideoSession {
     return this.controlSocket.write(packet);
   }
 
+  consumeControl(chunk) {
+    this.controlBuffer = Buffer.concat([this.controlBuffer, chunk]);
+    while (this.controlBuffer.length) {
+      const type = this.controlBuffer[0];
+      if (type === 0) {
+        if (this.controlBuffer.length < 5) return;
+        const length = this.controlBuffer.readUInt32BE(1);
+        if (length > 16 * 1024 * 1024) {
+          this.onDiagnostic?.({ stage: 'clipboard-response-invalid', serial: this.serial, length, bufferedBytes: this.controlBuffer.length, hex: this.controlBuffer.subarray(0, 32).toString('hex') });
+          return this.failControl(new Error('Invalid clipboard response size'));
+        }
+        if (this.controlBuffer.length < 5 + length) return;
+        const text = this.controlBuffer.subarray(5, 5 + length).toString('utf8');
+        this.controlBuffer = this.controlBuffer.subarray(5 + length);
+        const request = this.clipboardRequests.shift();
+        request?.resolve(text);
+        this.onClipboard?.(text);
+        continue;
+      }
+      if (type === 1) {
+        if (this.controlBuffer.length < 9) return;
+        this.controlBuffer = this.controlBuffer.subarray(9);
+        continue;
+      }
+      this.onDiagnostic?.({ stage: 'control-message-unsupported', serial: this.serial, type, bufferedBytes: this.controlBuffer.length });
+      return this.failControl(new Error(`Unsupported scrcpy control response: ${type}`));
+    }
+  }
+
+  sendKeyStroke(keycode, metaState = 0, repeat = 0) {
+    if (this.closed || !this.controlSocket?.writable) throw new Error('scrcpy control channel is unavailable');
+    const code = Number(keycode);
+    const meta = Number(metaState);
+    const repeatCount = Number(repeat);
+    if (![code, meta, repeatCount].every(Number.isInteger) || code < 0 || meta < 0 || repeatCount < 0) {
+      throw new Error('Invalid key event');
+    }
+    // Android receives the modifier state on the target key event. Sending
+    // synthetic Ctrl/Shift key events as well can leave modifiers stuck when
+    // shortcuts are repeated quickly, so keep each stroke to a down/up pair.
+    return this.controlSocket.write(Buffer.concat([
+      encodeKeyMessage('DOWN', code, repeatCount, meta),
+      encodeKeyMessage('UP', code, 0, meta),
+    ]));
+  }
+
+  sendText(text) {
+    if (this.closed || !this.controlSocket?.writable) throw new Error('scrcpy control channel is unavailable');
+    const data = Buffer.from(String(text ?? ''), 'utf8');
+    if (data.length > 16 * 1024 * 1024) throw new Error('Text input is too long');
+    const message = Buffer.alloc(5 + data.length);
+    message[0] = 1;
+    message.writeUInt32BE(data.length, 1);
+    data.copy(message, 5);
+    return this.controlSocket.write(message);
+  }
+
+  setClipboard(text, paste = true) {
+    if (this.closed || !this.controlSocket?.writable) throw new Error('scrcpy control channel is unavailable');
+    const data = Buffer.from(String(text ?? ''), 'utf8');
+    if (data.length > 16 * 1024 * 1024) throw new Error('Clipboard text is too long');
+    const sequence = ++this.clipboardSequence;
+    const message = Buffer.alloc(14 + data.length);
+    message[0] = 9;
+    message.writeBigUInt64BE(sequence, 1);
+    message[9] = paste ? 1 : 0;
+    message.writeUInt32BE(data.length, 10);
+    data.copy(message, 14);
+    return this.controlSocket.write(message);
+  }
+
+  requestClipboard(copyKey = 1) {
+    if (this.closed || !this.controlSocket?.writable) return Promise.reject(new Error('scrcpy control channel is unavailable'));
+    if (![0, 1, 2].includes(Number(copyKey))) return Promise.reject(new Error('Invalid clipboard copy mode'));
+    return new Promise((resolve, reject) => {
+      const request = { resolve: null, reject: null };
+      const timer = setTimeout(() => {
+        const index = this.clipboardRequests.indexOf(request);
+        if (index >= 0) this.clipboardRequests.splice(index, 1);
+        reject(new Error('Timed out reading phone clipboard'));
+      }, 3000);
+      request.resolve = (text) => { clearTimeout(timer); resolve(text); };
+      request.reject = (error) => { clearTimeout(timer); reject(error); };
+      this.clipboardRequests.push(request);
+      try {
+        this.controlSocket.write(Buffer.from([8, Number(copyKey)]));
+      } catch (error) {
+        this.clipboardRequests.splice(this.clipboardRequests.indexOf(request), 1);
+        clearTimeout(timer);
+        reject(error);
+      }
+    });
+  }
+
   connectWithRetry() {
     return this.connectScrcpySocket('video', true);
   }
@@ -196,6 +333,8 @@ class VideoSession {
       if (this.buffer.length < 12 + length) return;
       const packet = this.buffer.subarray(12, 12 + length);
       this.buffer = this.buffer.subarray(12 + length);
+      this.videoPackets += 1;
+      this.lastVideoPacketAt = Date.now();
       const keyFlag = 1n << 61n;
       const configFlag = 1n << 62n;
       const keyframe = (ptsRaw & keyFlag) !== 0n;
@@ -230,13 +369,31 @@ class VideoSession {
   broadcastText(value) { for (const client of this.clients) client.sendText(value); }
   broadcastBinary(timestamp, keyframe, packet) { for (const client of this.clients) client.sendBinary(timestamp, keyframe, packet); }
 
-  fail(error) { this.broadcastText({ type: 'error', message: error.message }); this.stop(); }
-  stop() {
+  fail(error) {
+    this.onDiagnostic?.({ stage: 'video-session-fail', serial: this.serial, error: error.message, serverOutput: this.serverOutput });
+    this.broadcastText({ type: 'error', message: error.message });
+    this.stop(error.message);
+  }
+  failControl(error) {
+    if (this.closed || !this.controlSocket) return;
+    this.onDiagnostic?.({ stage: 'control-session-fail', serial: this.serial, error: error.message, bufferedBytes: this.controlBuffer.length });
+    this.broadcastText({ type: 'control-error', message: error.message });
+    const controlSocket = this.controlSocket;
+    this.controlSocket = null;
+    controlSocket.destroy();
+    for (const request of this.clipboardRequests.splice(0)) request.reject(error);
+  }
+  stop(reason = 'Video stream stopped') {
     if (this.closed) return;
+    this.onDiagnostic?.({ stage: 'video-session-stop', serial: this.serial, reason, videoPackets: this.videoPackets, serverOutput: this.serverOutput });
     this.closed = true;
     clearTimeout(this.idleTimer);
+    this.broadcastText({ type: 'error', message: reason });
     this.socket?.destroy();
     this.controlSocket?.destroy();
+    for (const client of this.clients) client.close();
+    this.clients.clear();
+    for (const request of this.clipboardRequests.splice(0)) request.reject(new Error('Video stream stopped'));
     this.serverProcess?.kill();
     if (this.port) {
       run(this.adbPath, ['-s', this.serial, 'forward', '--remove', `tcp:${this.port}`]).catch(() => {});
@@ -261,8 +418,10 @@ class VideoStreamManager {
       await pending.promise.catch(() => {});
       return this.get(serial, fps, bitRate, maxSize);
     }
-    existing?.stop();
+    existing?.stop('Video settings changed');
     const session = new VideoSession(serial, fps, bitRate, maxSize, this.adbPath);
+    session.onClipboard = (text) => this.onClipboard?.(serial, text);
+    session.onDiagnostic = (record) => this.onDiagnostic?.(record);
     session.onStopped = (stopped) => {
       if (this.sessions.get(serial) === stopped) this.sessions.delete(serial);
     };
@@ -279,6 +438,31 @@ class VideoStreamManager {
     if (!session || session.closed) throw new Error('Start the device preview before sending touch input');
     return session.sendTouch(action, x, y);
   }
+  async readySession(serial, message) {
+    const deadline = Date.now() + CONTROL_READY_WAIT_MS;
+    while (Date.now() < deadline) {
+      const session = this.sessions.get(serial);
+      if (session && !session.closed && session.controlSocket?.writable) return session;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    throw new Error(message);
+  }
+  async sendKeyStroke(serial, keycode, metaState = 0, repeat = 0) {
+    const session = await this.readySession(serial, 'Start the device preview before sending keyboard input');
+    return session.sendKeyStroke(keycode, metaState, repeat);
+  }
+  async sendText(serial, text) {
+    const session = await this.readySession(serial, 'Start the device preview before sending text');
+    return session.sendText(text);
+  }
+  async setClipboard(serial, text, paste = true) {
+    const session = await this.readySession(serial, 'Start the device preview before using clipboard');
+    return session.setClipboard(text, paste);
+  }
+  async requestClipboard(serial, copyKey = 1) {
+    const session = await this.readySession(serial, 'Start the device preview before reading clipboard');
+    return session.requestClipboard(copyKey);
+  }
 }
 
-module.exports = { VideoStreamManager, VideoSession, encodeTouchMessage };
+module.exports = { VideoStreamManager, VideoSession, encodeTouchMessage, encodeKeyMessage };

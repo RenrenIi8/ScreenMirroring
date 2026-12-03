@@ -16,9 +16,12 @@ export const api = window.screenMirror || {
   enableWifi: (payload) => request('/api/enable-wifi', payload),
   pairWifi: (payload) => request('/api/pair', payload),
   touch: (payload) => request('/api/touch', payload),
+  sendKey: (payload) => request('/api/key', payload),
+  sendText: (payload) => request('/api/text', payload),
+  setClipboard: (payload) => request('/api/clipboard/set', payload),
+  getClipboard: (serial, copyKey = 1) => request('/api/clipboard/get', { serial, copyKey }),
   setResolution: (payload) => request('/api/resolution', payload),
   openDeviceWindow: (serial) => window.open(`/?serial=${encodeURIComponent(serial)}`, '_blank'),
-  openAdbHelp: () => window.alert('USB: enable USB debugging and accept the device prompt. Wi-Fi: use the connection dialog.'),
 };
 
 export const isWifiDevice = (device) => device.transport === 'wifi'

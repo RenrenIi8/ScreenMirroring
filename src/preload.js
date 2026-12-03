@@ -4,15 +4,30 @@ contextBridge.exposeInMainWorld('screenMirror', {
   listDevices: () => ipcRenderer.invoke('devices:list'),
   getScreenSize: (serial) => ipcRenderer.invoke('devices:screen-size', serial),
   connectWifi: (address) => ipcRenderer.invoke('devices:connect-wifi', address),
-  disconnectWifi: (serial) => ipcRenderer.invoke('devices:disconnect-wifi', serial),
   enableWifi: (payload) => ipcRenderer.invoke('devices:enable-wifi', payload),
   pairWifi: (payload) => ipcRenderer.invoke('devices:pair-wifi', payload),
-  tap: (payload) => ipcRenderer.invoke('devices:tap', payload),
-  swipe: (payload) => ipcRenderer.invoke('devices:swipe', payload),
   touch: (payload) => ipcRenderer.invoke('devices:touch', payload),
+  sendKey: (payload) => ipcRenderer.invoke('devices:key', payload),
+  sendText: (payload) => ipcRenderer.invoke('devices:text', payload),
+  setClipboard: (payload) => ipcRenderer.invoke('devices:clipboard-set', payload),
+  getClipboard: (serial, copyKey = 1) => ipcRenderer.invoke('devices:clipboard-get', { serial, copyKey }),
+  readClipboard: () => ipcRenderer.invoke('system:clipboard-read'),
+  writeClipboard: (text) => ipcRenderer.invoke('system:clipboard-write', String(text ?? '')),
+  onClipboard: (listener) => {
+    const handler = (_event, payload) => listener(payload);
+    ipcRenderer.on('devices:clipboard', handler);
+    return () => ipcRenderer.removeListener('devices:clipboard', handler);
+  },
+  logInputDiagnostic: (record) => ipcRenderer.send('diagnostics:input', record),
   setResolution: (payload) => ipcRenderer.invoke('devices:resolution', payload),
-  openAdbHelp: () => ipcRenderer.invoke('app:open-adb-help'),
+  getStreamPort: () => ipcRenderer.invoke('app:stream-port'),
   openDeviceWindow: (serial) => ipcRenderer.invoke('app:open-device-window', serial),
+  getOpenDeviceWindows: () => ipcRenderer.invoke('app:open-device-windows'),
+  onDeviceWindowState: (listener) => {
+    const handler = (_event, payload) => listener(payload);
+    ipcRenderer.on('device-window-state', handler);
+    return () => ipcRenderer.removeListener('device-window-state', handler);
+  },
   windowControls: {
     minimize: () => ipcRenderer.send('window:minimize'),
     toggleMaximize: () => ipcRenderer.invoke('window:toggle-maximize'),

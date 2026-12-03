@@ -34,15 +34,55 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, await service.getScreenSize(serial));
     }
     if (parsed.pathname === '/api/connect' && req.method === 'POST') return json(res, 200, await service.connectWifi((await body(req)).address));
-    if (parsed.pathname === '/api/disconnect' && req.method === 'POST') return json(res, 200, await service.disconnectWifi((await body(req)).serial));
     if (parsed.pathname === '/api/enable-wifi' && req.method === 'POST') { const data = await body(req); return json(res, 200, await service.enableWifi(data.serial, data.port)); }
     if (parsed.pathname === '/api/pair' && req.method === 'POST') { const data = await body(req); return json(res, 200, await service.pairWifi(data.pairingAddress, data.pairingCode, data.connectAddress)); }
-    if (parsed.pathname === '/api/tap' && req.method === 'POST') return json(res, 200, { ok: await service.tap(...Object.values(await body(req))) });
-    if (parsed.pathname === '/api/swipe' && req.method === 'POST') { const data = await body(req); return json(res, 200, { ok: await service.swipe(data.serial, data.x1, data.y1, data.x2, data.y2, data.duration) }); }
     if (parsed.pathname === '/api/touch' && req.method === 'POST') {
       const data = await body(req);
+      if (Array.isArray(data.targets) && data.targets.length) {
+        const sourceWidth = Number(data.sourceWidth) || 1;
+        const sourceHeight = Number(data.sourceHeight) || 1;
+        const targets = [...new Set(data.targets.filter((serial) => typeof serial === 'string' && serial))];
+        const results = await Promise.allSettled(targets.map(async (serial) => {
+          const session = streams.sessions.get(serial);
+          const size = session?.meta?.width && session?.meta?.height
+            ? { width: session.meta.width, height: session.meta.height }
+            : await service.getScreenSize(serial);
+          const x = Math.round(Number(data.x) / sourceWidth * size.width);
+          const y = Math.round(Number(data.y) / sourceHeight * size.height);
+          if (session && !session.closed) return streams.touch(serial, data.action, x, y);
+          return service.touch(serial, data.action, x, y);
+        }));
+        const failures = results.filter((result) => result.status === 'rejected');
+        if (failures.length === results.length) throw failures[0].reason;
+        return json(res, 200, { ok: true, failedDevices: failures.length });
+      }
       if (streams.sessions.has(data.serial)) return json(res, 200, { ok: streams.touch(data.serial, data.action, data.x, data.y) });
       return json(res, 200, { ok: await service.touch(data.serial, data.action, data.x, data.y) });
+    }
+    if (parsed.pathname === '/api/key' && req.method === 'POST') {
+      const data = await body(req);
+      if (streams.sessions.has(data.serial)) {
+        return json(res, 200, { ok: await streams.sendKeyStroke(data.serial, data.keycode, data.metaState, data.repeat || 0) });
+      }
+      return json(res, 200, { ok: await service.keyEvent(data.serial, data.keycode, data.metaState, data.repeat || 0) });
+    }
+    if (parsed.pathname === '/api/text' && req.method === 'POST') {
+      const data = await body(req);
+      const result = streams.sessions.has(data.serial)
+        ? await streams.sendText(data.serial, data.text)
+        : await service.typeText(data.serial, data.text);
+      return json(res, 200, { ok: result });
+    }
+    if (parsed.pathname === '/api/clipboard/set' && req.method === 'POST') {
+      const data = await body(req);
+      const result = streams.sessions.has(data.serial)
+        ? await streams.setClipboard(data.serial, data.text, data.paste !== false)
+        : data.paste !== false && await service.typeText(data.serial, data.text);
+      return json(res, 200, { ok: result !== false });
+    }
+    if (parsed.pathname === '/api/clipboard/get' && req.method === 'POST') {
+      const data = await body(req);
+      return json(res, 200, { text: await streams.requestClipboard(data.serial, data.copyKey) });
     }
     if (parsed.pathname === '/api/resolution' && req.method === 'POST') { const data = await body(req); return json(res, 200, await service.setResolution(data.serial, data.width, data.height)); }
     const requestedPath = parsed.pathname === '/' ? 'index.html' : decodeURIComponent(parsed.pathname).replace(/^\/+/, '');
@@ -151,7 +191,35 @@ server.on('upgrade', async (req, socket) => {
   }
 });
 
-const port = Number(process.env.PORT || 3210);
-server.listen(port, '127.0.0.1', () => console.log(`ScreenDock web mode: http://127.0.0.1:${port}`));
+const configuredPort = Number(process.env.PORT || 3210);
+let port = configuredPort;
+let resolveServerReady;
+let rejectServerReady;
+const serverReady = new Promise((resolve, reject) => {
+  resolveServerReady = resolve;
+  rejectServerReady = reject;
+});
 
-module.exports = { server, port, streams };
+function listenServer(candidatePort) {
+  const onListening = () => {
+    server.removeListener('error', onError);
+    port = server.address().port;
+    console.log(`ScreenDock web mode: http://127.0.0.1:${port}`);
+    resolveServerReady(port);
+  };
+  const onError = (error) => {
+    server.removeListener('listening', onListening);
+    if (error.code === 'EADDRINUSE' && candidatePort === configuredPort) {
+      listenServer(0);
+      return;
+    }
+    rejectServerReady(error);
+  };
+  server.once('listening', onListening);
+  server.once('error', onError);
+  server.listen(candidatePort, '127.0.0.1');
+}
+
+listenServer(configuredPort);
+
+module.exports = { server, port, streams, serverReady };

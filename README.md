@@ -37,7 +37,7 @@ ScreenDock 是一款 Windows Android 多设备投屏工具。它使用 Node.js�
 - 视频分辨率只影响投屏编码尺寸，不会更改手机系统分辨率。
 - 设置页支持中文/English 和白天/黑夜模式。
 - “移除设备”只会从 ScreenDock 列表中隐藏设备，不会卸载手机组件或断开手机系统设置的连接。
-
+1
 ## 从源码运行
 
 需要 Windows x64、Node.js 20.19+（或 22.12+）和 npm。

@@ -68,7 +68,9 @@ const server = http.createServer(async (req, res) => {
     }
     if (parsed.pathname === '/api/text' && req.method === 'POST') {
       const data = await body(req);
-      const result = streams.sessions.has(data.serial)
+      const result = data.transport === 'adb'
+        ? await service.typeText(data.serial, data.text)
+        : streams.sessions.has(data.serial)
         ? await streams.sendText(data.serial, data.text)
         : await service.typeText(data.serial, data.text);
       return json(res, 200, { ok: result });

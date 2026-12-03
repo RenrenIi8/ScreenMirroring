@@ -183,6 +183,18 @@ ipcMain.handle('devices:text', async (_event, payload) => {
   if (streams.sessions.has(payload.serial)) return streams.sendText(payload.serial, payload.text);
   return service.typeText(payload.serial, payload.text);
 });
+ipcMain.handle('devices:adb-text', async (_event, payload) => {
+  const startedAt = Date.now();
+  logInputDiagnostic({ stage: 'adb-text-start', serial: payload.serial, length: String(payload.text ?? '').length });
+  try {
+    const result = await service.typeText(payload.serial, payload.text);
+    logInputDiagnostic({ stage: 'adb-text-complete', serial: payload.serial, elapsedMs: Date.now() - startedAt, length: String(payload.text ?? '').length });
+    return result;
+  } catch (error) {
+    logInputDiagnostic({ stage: 'adb-text-error', serial: payload.serial, elapsedMs: Date.now() - startedAt, error: error.message });
+    throw error;
+  }
+});
 ipcMain.handle('devices:clipboard-set', async (_event, payload) => {
   if (streams.sessions.has(payload.serial)) return streams.setClipboard(payload.serial, payload.text, payload.paste !== false);
   if (payload.paste !== false) return service.typeText(payload.serial, payload.text);

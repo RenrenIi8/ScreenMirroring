@@ -9,6 +9,7 @@ contextBridge.exposeInMainWorld('screenMirror', {
   touch: (payload) => ipcRenderer.invoke('devices:touch', payload),
   sendKey: (payload) => ipcRenderer.invoke('devices:key', payload),
   sendText: (payload) => ipcRenderer.invoke('devices:text', payload),
+  sendAdbText: (payload) => ipcRenderer.invoke('devices:adb-text', payload),
   setClipboard: (payload) => ipcRenderer.invoke('devices:clipboard-set', payload),
   getClipboard: (serial, copyKey = 1) => ipcRenderer.invoke('devices:clipboard-get', { serial, copyKey }),
   readClipboard: () => ipcRenderer.invoke('system:clipboard-read'),

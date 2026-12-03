@@ -45,6 +45,9 @@ const keyboardInput = ref(null);
 const composing = ref(false);
 const copyPending = ref(false);
 let clipboardCopyTimer;
+let clipboardCopyPromise;
+let copiedDeviceText = '';
+let copiedDeviceTextTimer;
 const secondaryInputQueues = new Map();
 let disposed = false;
 function multiTargets() {
@@ -111,6 +114,14 @@ let removeClipboardListener;
 let inputQueue = Promise.resolve();
 let diagnosticTimer;
 let diagnosticSequence = 0;
+let compositionFlushTimer;
+let compositionTarget;
+let compositionFallback = '';
+let compositionValue = '';
+let compositionFocusRestorePending = false;
+let clipboardTextFlushTimer;
+let pendingClipboardText = '';
+let keyboardFocusTimer;
 
 function logInputDiagnostic(record) {
   window.screenMirror?.logInputDiagnostic?.({ window: 'preview', serial, ...record });
@@ -242,7 +253,32 @@ async function toggleMaximize() {
 function closeWindow() { windowControls?.close(); }
 
 function focusKeyboard() {
+  if (composing.value) {
+    compositionFocusRestorePending = true;
+    return;
+  }
   keyboardInput.value?.focus({ preventScroll: true });
+}
+
+function restoreKeyboardFocus() {
+  if (disposed || !stream.active.value || !document.hasFocus()) return;
+  if (composing.value) {
+    compositionFocusRestorePending = true;
+    return;
+  }
+  if (document.activeElement !== keyboardInput.value) focusKeyboard();
+}
+
+function onKeyboardBlur() {
+  if (disposed || !stream.active.value || !document.hasFocus()) return;
+  compositionFocusRestorePending = true;
+  if (composing.value) return;
+  clearTimeout(keyboardFocusTimer);
+  keyboardFocusTimer = setTimeout(() => {
+    keyboardFocusTimer = undefined;
+    compositionFocusRestorePending = false;
+    restoreKeyboardFocus();
+  }, 0);
 }
 
 function readHostClipboard() {
@@ -265,16 +301,62 @@ function writeHostClipboard(text) {
 
 async function pasteFromHost() {
   try {
-    const text = await readHostClipboard();
-    if (text) await enqueueInput(() => sendToMultiTargets((targetSerial) => api.setClipboard({ serial: targetSerial, text, paste: true })));
+    if (clipboardCopyPromise) await clipboardCopyPromise;
+    let text = copiedDeviceText || await readHostClipboard();
+    if (!text) text = await readDeviceClipboardWithRetry();
+    copiedDeviceText = '';
+    clearTimeout(copiedDeviceTextTimer);
+    await flushPendingClipboardText();
+    if (text) await sendTextPayload(text, false, true);
   } catch (error) { ElMessage.error(error.message); }
+}
+
+async function pasteTextToDevice(text) {
+  if (!text) return;
+  await sendTextPayload(text, false, true);
+}
+
+function onKeyboardPaste(event) {
+  event.preventDefault();
+  if (clipboardCopyPromise || copyPending.value) {
+    void pasteFromHost();
+    return;
+  }
+  const text = event.clipboardData?.getData('text/plain') || '';
+  if (text) {
+    void pasteTextToDevice(text).catch((error) => ElMessage.error(error.message));
+    return;
+  }
+  void pasteFromHost();
 }
 
 function onDeviceClipboard(text) {
   if (!copyPending.value) return;
+  copiedDeviceText = text || '';
+  clearTimeout(copiedDeviceTextTimer);
+  copiedDeviceTextTimer = setTimeout(() => { copiedDeviceText = ''; }, 2500);
   copyPending.value = false;
   clearTimeout(clipboardCopyTimer);
-  void writeHostClipboard(text).catch((error) => ElMessage.error(error.message));
+  if (text) void writeHostClipboard(text).catch((error) => ElMessage.error(error.message));
+}
+
+function waitForClipboardRetry(delayMs) {
+  return new Promise((resolve) => setTimeout(resolve, delayMs));
+}
+
+async function readDeviceClipboardWithRetry() {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    try {
+      const result = await api.getClipboard(serial, 1);
+      const text = typeof result === 'string' ? result : result?.text || '';
+      if (text) {
+        await writeHostClipboard(text);
+        return text;
+      }
+    } catch { /* The clipboard may not be updated until the next control round. */ }
+    await waitForClipboardRetry(45 + attempt * 35);
+  }
+  return '';
 }
 
 function isKeyboardInput(target) { return target === keyboardInput.value; }
@@ -285,17 +367,54 @@ function enqueueInput(task) {
   return next;
 }
 
+function flushPendingClipboardText() {
+  clearTimeout(clipboardTextFlushTimer);
+  clipboardTextFlushTimer = undefined;
+  const text = pendingClipboardText;
+  pendingClipboardText = '';
+  if (!text) return Promise.resolve();
+  return sendTextPayload(text, false, true);
+}
+
+function scheduleClipboardTextFlush() {
+  clearTimeout(clipboardTextFlushTimer);
+  clipboardTextFlushTimer = setTimeout(() => {
+    clipboardTextFlushTimer = undefined;
+    void flushPendingClipboardText().catch((error) => ElMessage.error(error.message));
+  }, 24);
+}
+
 function sendKeyPair(keycode, metaState, repeat = 0) {
   const diagnosticId = `${Date.now()}-${++diagnosticSequence}`;
-  logInputDiagnostic({ stage: 'renderer-key-start', id: diagnosticId, keycode, metaState });
+  logInputDiagnostic({ stage: 'renderer-key-start', id: diagnosticId, keycode, metaState, repeat });
   traceVideoAfterInput();
   const startedAt = performance.now();
-  return enqueueInput(() => sendToMultiTargets((targetSerial) => api.sendKey({ serial: targetSerial, keycode, metaState, repeat, diagnosticId })))
+  return flushPendingClipboardText()
+    .then(() => enqueueInput(() => sendToMultiTargets((targetSerial) => api.sendKey({ serial: targetSerial, keycode, metaState, repeat, diagnosticId }))))
     .then((result) => {
       logInputDiagnostic({ stage: 'renderer-key-complete', id: diagnosticId, elapsedMs: Math.round(performance.now() - startedAt) });
       return result;
     }, (error) => {
       logInputDiagnostic({ stage: 'renderer-key-error', id: diagnosticId, elapsedMs: Math.round(performance.now() - startedAt), error: error.message });
+      throw error;
+    });
+}
+
+function sendTextPayload(text, paste, adb = false) {
+  const diagnosticId = `${Date.now()}-${++diagnosticSequence}`;
+  const method = adb ? 'adb-text' : (paste ? 'clipboard' : 'text');
+  const startedAt = performance.now();
+  logInputDiagnostic({ stage: 'renderer-text-start', id: diagnosticId, method, length: text.length });
+  return enqueueInput(() => sendToMultiTargets((targetSerial) => (adb && api.sendAdbText
+    ? api.sendAdbText({ serial: targetSerial, text })
+    : paste
+      ? api.setClipboard({ serial: targetSerial, text, paste: true })
+      : api.sendText({ serial: targetSerial, text }))))
+    .then((result) => {
+      logInputDiagnostic({ stage: 'renderer-text-complete', id: diagnosticId, method, elapsedMs: Math.round(performance.now() - startedAt) });
+      return result;
+    }, (error) => {
+      logInputDiagnostic({ stage: 'renderer-text-error', id: diagnosticId, method, elapsedMs: Math.round(performance.now() - startedAt), error: error.message });
       throw error;
     });
 }
@@ -307,35 +426,92 @@ function sendNavigationKey(keycode) {
 
 function sendComposedText(text) {
   if (!text || !stream.active.value) return;
-  void enqueueInput(() => sendToMultiTargets((targetSerial) => api.sendText({ serial: targetSerial, text }))).catch((error) => ElMessage.error(error.message));
+  if (/[^\x00-\x7F]/u.test(text)) {
+    pendingClipboardText += text;
+    scheduleClipboardTextFlush();
+    return;
+  }
+  void flushPendingClipboardText()
+    .then(() => sendTextPayload(text, false, true))
+    .catch((error) => ElMessage.error(error.message));
+}
+
+function flushKeyboardInput(target, fallback = '', preferFallback = false) {
+  const value = preferFallback && fallback ? fallback : (target?.value || compositionValue || fallback);
+  if (value) sendComposedText(value);
+  if (target) target.value = '';
+  compositionFallback = '';
+  compositionValue = '';
 }
 
 function onKeyboardInput(event) {
-  if (composing.value || event.isComposing) return;
-  const value = event.target.value;
-  if (value) sendComposedText(value);
-  event.target.value = '';
+  if (composing.value || event.isComposing || compositionFlushTimer) {
+    compositionValue = event.target?.value || compositionValue;
+    return;
+  }
+  flushKeyboardInput(event.target);
 }
 
-function onCompositionStart() { composing.value = true; }
+function onKeyboardBeforeInput(event) {
+  if (composing.value || event.isComposing) {
+    compositionValue = event.target?.value || compositionValue;
+    if (event.data) compositionFallback = event.data;
+  }
+}
+
+function onCompositionStart(event) {
+  clearTimeout(keyboardFocusTimer);
+  keyboardFocusTimer = undefined;
+  if (compositionFlushTimer) {
+    clearTimeout(compositionFlushTimer);
+    compositionFlushTimer = undefined;
+    const target = compositionTarget;
+    const fallback = compositionFallback;
+    compositionTarget = undefined;
+    flushKeyboardInput(target, fallback, Boolean(fallback));
+  }
+  clearTimeout(compositionFlushTimer);
+  compositionFallback = '';
+  compositionValue = event.target?.value || '';
+  compositionTarget = event.target;
+  composing.value = true;
+}
 function onCompositionEnd(event) {
   composing.value = false;
-  sendComposedText(event.data || event.target.value);
-  event.target.value = '';
+  const target = event.target;
+  compositionFallback = event.data || '';
+  compositionValue = target?.value || compositionValue;
+  compositionTarget = target;
+  logInputDiagnostic({ stage: 'renderer-composition-end', dataLength: compositionFallback.length, valueLength: target?.value?.length || 0 });
+  clearTimeout(compositionFlushTimer);
+  compositionFlushTimer = setTimeout(() => {
+    const pendingTarget = compositionTarget;
+    const fallback = compositionFallback;
+    compositionTarget = undefined;
+    compositionFlushTimer = undefined;
+    flushKeyboardInput(pendingTarget, fallback, Boolean(fallback));
+    if (compositionFocusRestorePending) {
+      compositionFocusRestorePending = false;
+      restoreKeyboardFocus();
+    }
+  }, 16);
 }
 
 function onPreviewKeyDown(event) {
-  if (!stream.active.value || event.isComposing) return;
+  if (!stream.active.value || event.isComposing || composing.value) return;
   const key = event.key;
+  const keyboardTarget = isKeyboardInput(event.target);
   if ((event.altKey && (key === 'Tab' || key === 'F4'))
     || (event.metaKey && key === 'Tab')
     || (event.ctrlKey && event.shiftKey && key === 'Escape')
     || (event.ctrlKey && event.altKey && key === 'Delete')) return;
+  if (keyboardTarget && ((event.ctrlKey || event.metaKey) && key === ' ')) return;
   const metaState = (event.shiftKey ? 0x41 : 0) | (event.altKey ? 0x12 : 0) | (event.ctrlKey ? 0x3000 : 0) | (event.metaKey ? 0x30000 : 0);
   const keycode = keycodes[key] ?? keycodes[key.toUpperCase()];
   const shortcut = event.ctrlKey || event.metaKey;
   const lowerKey = key.toLowerCase();
   if ((shortcut && lowerKey === 'v') || (key === 'Insert' && event.shiftKey && !shortcut)) {
+    if (keyboardTarget) return;
     event.preventDefault();
     if (!event.repeat) void pasteFromHost();
     return;
@@ -346,9 +522,14 @@ function onPreviewKeyDown(event) {
       const copyKeycode = key === 'Insert' ? keycodes.C : keycode;
       if (copyKeycode === undefined) return;
       copyPending.value = true;
+      copiedDeviceText = '';
       clearTimeout(clipboardCopyTimer);
       clipboardCopyTimer = setTimeout(() => { copyPending.value = false; }, 3000);
-      void sendKeyPair(copyKeycode, metaState).catch((error) => {
+      clipboardCopyPromise = sendKeyPair(copyKeycode, metaState)
+        .then(() => waitForClipboardRetry(80))
+        .then(() => copiedDeviceText || readDeviceClipboardWithRetry())
+        .finally(() => { clipboardCopyPromise = undefined; });
+      void clipboardCopyPromise.catch((error) => {
         copyPending.value = false;
         clearTimeout(clipboardCopyTimer);
         ElMessage.error(error.message);
@@ -356,11 +537,12 @@ function onPreviewKeyDown(event) {
     }
     return;
   }
+  if (keyboardTarget && (key === 'Control' || key === 'Shift' || key === 'Alt' || key === 'Meta')) return;
   if (key === 'Control' || key === 'Shift' || key === 'Alt' || key === 'Meta') {
     event.preventDefault();
     return;
   }
-  if (isKeyboardInput(event.target) && key.length === 1 && !shortcut && !event.altKey) return;
+  if (keyboardTarget && key.length === 1 && !shortcut && !event.altKey) return;
   if (!shortcut && !event.altKey && key.length === 1) {
     event.preventDefault();
     sendComposedText(key);
@@ -375,6 +557,7 @@ onMounted(async () => {
   document.documentElement.dataset.theme = theme.value;
   window.addEventListener('storage', onStorage);
   window.addEventListener('keydown', onPreviewKeyDown, true);
+  window.addEventListener('focus', restoreKeyboardFocus);
   removeClipboardListener = window.screenMirror?.onClipboard?.((payload) => {
     if (payload?.serial === serial) onDeviceClipboard(payload.text || '');
   });
@@ -397,9 +580,19 @@ onBeforeUnmount(() => {
   secondaryInputQueues.clear();
   clearInterval(diagnosticTimer);
   clearTimeout(clipboardCopyTimer);
+  clearTimeout(copiedDeviceTextTimer);
+  clearTimeout(compositionFlushTimer);
+  clearTimeout(clipboardTextFlushTimer);
+  clearTimeout(keyboardFocusTimer);
+  compositionTarget = undefined;
+  compositionValue = '';
+  compositionFocusRestorePending = false;
+  pendingClipboardText = '';
+  copiedDeviceText = '';
   removeClipboardListener?.();
   window.removeEventListener('storage', onStorage);
   window.removeEventListener('keydown', onPreviewKeyDown, true);
+  window.removeEventListener('focus', restoreKeyboardFocus);
   removeMaximizedListener?.();
   resizeObserver?.disconnect();
   canvasAttributeObserver?.disconnect();
@@ -422,7 +615,7 @@ onBeforeUnmount(() => {
         <el-tooltip :content="t('closeWindow')"><el-button text class="window-close" :aria-label="t('closeWindow')" @click="closeWindow"><el-icon><Close /></el-icon></el-button></el-tooltip>
       </div>
       <textarea ref="keyboardInput" class="preview-keyboard-input" tabindex="0" aria-hidden="true"
-        @input="onKeyboardInput" @compositionstart="onCompositionStart" @compositionend="onCompositionEnd" />
+        @beforeinput="onKeyboardBeforeInput" @input="onKeyboardInput" @paste="onKeyboardPaste" @compositionstart="onCompositionStart" @compositionend="onCompositionEnd" @blur="onKeyboardBlur" />
     </header>
     <div ref="viewportRef" class="preview-viewport">
       <div ref="scrollRef" class="preview-screen" @scroll="syncScroll">

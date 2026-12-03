@@ -172,7 +172,7 @@ button, input, select { font: inherit; }
 .preview-device-controls:hover, .preview-device-controls:focus-within { opacity: 0.96; }
 .preview-device-controls .el-button { width: 32px; height: 32px; margin: 0; border: 1px solid transparent; color: var(--text); background: transparent; pointer-events: auto; }
 .preview-device-controls .el-button:hover { border-color: var(--accent); color: var(--accent); background: var(--surface-raised); }
-.preview-keyboard-input { position: fixed; z-index: -1; left: -10000px; top: 0; width: 1px; height: 1px; opacity: 0; }
+.preview-keyboard-input { position: fixed; z-index: -1; left: -10000px; top: 0; width: 1px; height: 1px; opacity: 0; -webkit-app-region: no-drag; }
 .preview-viewport { position: relative; display: flex; min-width: 0; min-height: 0; flex: 1; overflow: hidden; background: #080b0d; }
 .preview-screen { display: block; width: 100%; height: 100%; overflow: auto; padding: 18px; background: #080b0d; scrollbar-width: none; }
 .preview-screen::-webkit-scrollbar { width: 0; height: 0; }

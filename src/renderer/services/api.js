@@ -18,6 +18,7 @@ export const api = window.screenMirror || {
   touch: (payload) => request('/api/touch', payload),
   sendKey: (payload) => request('/api/key', payload),
   sendText: (payload) => request('/api/text', payload),
+  sendAdbText: (payload) => request('/api/text', { ...payload, transport: 'adb' }),
   setClipboard: (payload) => request('/api/clipboard/set', payload),
   getClipboard: (serial, copyKey = 1) => request('/api/clipboard/get', { serial, copyKey }),
   setResolution: (payload) => request('/api/resolution', payload),
